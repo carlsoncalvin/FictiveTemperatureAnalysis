@@ -11,7 +11,6 @@ Colourbar shows measurement order (first → last).
 """
 
 import re
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -19,15 +18,16 @@ import matplotlib.pyplot as plt
 import matplotlib.cm as cm
 from matplotlib.colors import Normalize
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "codebase"))
-
-from ref_tf_analysis import (
+from analysis.sample_registry import (
     PRISTINE_CFG, UV_DATASETS, FINAL_BATTERY_ALL_REFS,
+)
+from analysis.helpers import (
     prepare_background, load_processed_data, load_ref_file,
     compute_Tf_safe, get_aging_files, parse_Ta, get_T1_T2, tf_in_range,
 )
 
-SAVE_DIR = Path(__file__).resolve().parent
+SAVE_DIR = Path(__file__).resolve().parent / "figs"
+SAVE_DIR.mkdir(exist_ok=True)
 
 
 def parse_date(file_path):
@@ -44,7 +44,6 @@ def main():
     # ── Pristine: seg 9, ordered by date then descending Ta ──────────
     bg = prepare_background(PRISTINE_CFG)
 
-    # Collect (fpath, Ta, date) then sort chronologically
     pris_entries = []
     for fpath in get_aging_files(PRISTINE_CFG):
         try:
@@ -55,7 +54,6 @@ def main():
             continue
         pris_entries.append((fpath, Ta, parse_date(fpath)))
 
-    # Sort by date ascending, then higher Ta first within same day
     pris_entries.sort(key=lambda x: (x[2], -x[1]))
 
     n_pris = len(pris_entries)

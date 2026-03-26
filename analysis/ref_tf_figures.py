@@ -1,37 +1,24 @@
 """
-Compare Tf of quenched glass (reference scans) before and after aging experiments.
+Reference Tf analysis for UV-irradiated PET crosslinking study.
 
 Tests the hypothesis that UV-irradiated PET undergoes crosslinking during
 calorimetric analysis: reactive species frozen in the glass gain mobility
 upon heating and react, raising Tg and therefore Tf.
 
-Datasets
---------
-Pristine: 58850 5D_conH
-UV final battery (58852): conA (1 wk), conC (1 mo), conF (3 mo), conH (5 mo), conK (8 mo)
-UV earlier campaign (58851): 5U_conH (5 mo)
-UV conK separate (58852_5U_conK): 8 months
+No baseline correction is applied — we analyse only reference (quenched-glass)
+scans, so there is no aging curve to correct against.  Tf is computed directly
+via equal-area construction on the background-subtracted reference curve.
 
-Generates six figures:
-  fig1  — ΔTf per experiment (pristine vs UV, coloured by irradiation duration)
-  fig2  — Multiref Tf trajectory within individual experiments
-  fig3  — All reference Tf vs irradiation duration (coloured by measurement order)
-  fig3b — Seg-9 Tf vs irradiation duration (coloured by UV dose)
-  fig4  — Top 5 Tf shifts: raw & normalised heating curves
-  fig5  — Final-battery start refs vs pristine 75°C seg 9
-
-Notes
------
-No baseline correction is applied. We are analysing only reference
-(quenched-glass) scans, so there is no aging curve to correct against.
-Tf is computed directly via equal-area construction on the bg-subtracted
-reference curve.
+Generates six figures
+---------------------
+fig1  — ΔTf per experiment (pristine vs UV, coloured by irradiation duration)
+fig2  — Multiref Tf trajectory within individual experiments
+fig3  — All reference Tf vs irradiation duration (coloured by measurement order)
+fig3b — Seg-9 Tf vs irradiation duration (coloured by UV dose)
+fig4  — Top 5 Tf shifts: raw & normalised heating curves
+fig5  — Final-battery start refs vs pristine 75°C seg 9
 """
 
-import glob
-import re
-import sys
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -39,307 +26,19 @@ import matplotlib.pyplot as plt
 import matplotlib.cm as cm
 from matplotlib.colors import Normalize
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "codebase"))
+from analysis.sample_registry import (
+    DATA_ROOT, FINAL_BATTERY_ALL_REFS,
+    PRISTINE_CFG, UV_DATASETS, ALL_CFGS,
+    _UV_MONTHS, _UV_CMAP, _UV_NORM, uv_color,
+)
+from analysis.helpers import (
+    get_T1_T2, prepare_background, load_processed_data, load_ref_file,
+    compute_Tf_safe, get_aging_files, parse_Ta, parse_rep,
+    get_ref_list, tf_in_range,
+)
 
-from data_parser import parse_mettler_dsc_txt_file, extract_T_and_dsc
-from fictive_temp_functions import fictive_temperature
-from utils import average_curves, subtract_background, slice_curve_idx
-
-SAVE_DIR = Path(__file__).resolve().parent
-DATA_ROOT = Path("/home/crc/Documents/PhD/Delta Env/experiments/FlashDSC/Data")
-CUT_IDX = 200
-
-# ── Reference-segment constants ───────────────────────────────────────
-
-FINAL_BATTERY_ALL_REFS = [5, 9] + [19 + n * 10 for n in range(9)] + [109, 113]
-
-_5U_58851_ALL_REFS = {
-    70:   [5, 9] + [73 + n * 10 for n in range(13)] + [197],
-    72.5: [5, 9] + [73 + n * 10 for n in range(13)] + [197],
-    75:   [5, 9] + [73 + n * 10 for n in range(13)] + [197],
-    77.5: [5, 9, 25] + [34 + n * 10 for n in range(17)] + [198],
-    90:   [5, 9] + [73 + n * 10 for n in range(13)] + [197],
-    92.5: [5, 9] + [73 + n * 10 for n in range(13)] + [197],
-    95:   [5, 9, 25] + [34 + n * 10 for n in range(17)] + [198],
-    97.5: [5, 9, 25] + [34 + n * 10 for n in range(17)] + [198],
-}
-
-
-# ── Dataset configurations ────────────────────────────────────────────
-
-def _fb_refs(Ta, start=(5, 9), end=(109, 113)):
-    return {Ta: {"start": list(start), "end": list(end)}}
-
-
-_fb_root = DATA_ROOT / "58852 final battery"
-_fb_temp_poly = (156.6 - 145.72, 0)
-
-PRISTINE_CFG = {
-    "label": "58850 5D (Pristine)",
-    "path": DATA_ROOT / "58850_5D_conH",
-    "file_glob": "XENE19 58850 calvin PET isotherm aging *.txt",
-    "bg_files": [DATA_ROOT / "58850_5D_conH" /
-                 "XENE19 58850 background -90,300C 1k Ks-1 20251112 n2 and n3.txt"],
-    "temp_poly": (156.6 - 145.6 - 3, 0),
-    "T1": (0, 50), "T2": (140, 190),
-    "T1_by_Ta": {
-        77.5: (0, 60), 75: (0, 60), 72.5: (0, 60), 70: (0, 50),
-        67.5: (0, 50), 65: (0, 50), 62.5: (0, 50), 39: (0, 50),
-    },
-    "T2_by_Ta": {
-        77.5: (130, 180), 75: (140, 190), 72.5: (140, 190), 70: (140, 190),
-        67.5: (145, 190), 65: (140, 190), 62.5: (140, 190), 39: (140, 190),
-    },
-    "uv_months": None,
-    "refs": {
-        77.5: {"start": [5, 9], "end": [127, 131]},
-        75:   {"start": [5, 9], "end": [145, 149]},
-        72.5: {"start": [5, 9], "end": [145, 149]},
-        70:   {"start": [5, 9], "end": [145, 149]},
-        67.5: {"start": [5, 9], "end": []},
-        65:   {"start": [5, 9], "end": [163, 167]},
-        62.5: {"start": [5, 9], "end": [163, 167]},
-        39:   {"start": [5, 9], "end": [163, 167]},
-    },
-    "extra_aging_files": [{
-        "path": str(DATA_ROOT / "58850_5D_conH" /
-                    "XENE19 58850 PET isotherm 39, 90k s end 20251121.txt"),
-        "Ta": 39, "refs": {"start": [9], "end": [13]},
-    }],
-    "all_ref_segs": None,
-    "Ta_parser": lambda f: float(Path(f).name.split()[6].strip(",")),
-}
-
-UV_DATASETS = [
-    {
-        "label": "5U conA (1 wk)",
-        "path": _fb_root / "5U_conA",
-        "file_glob": "XENE19 58852 calvin PET aging *.txt",
-        "bg_files": [_fb_root / "5U_conA" /
-                     "XENE19 58852 background -90,300C 1k Ks-1 w oil 20260126 pre conA.txt"],
-        "temp_poly": _fb_temp_poly,
-        "T1": (0, 50), "T2": (120, 160),
-        "uv_months": 0.25,
-        "refs": _fb_refs(75),
-        "all_ref_segs": {75: FINAL_BATTERY_ALL_REFS},
-        "Ta_parser": lambda f: float(Path(f).name.split()[5].strip(",")),
-        "start_ref_file": _fb_root / "5U_conA" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 20260126 conA start (post bad dyn, no Tg shift).txt",
-        "end_ref_file": _fb_root / "5U_conA" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 20260126 conA end.txt",
-        "Ta_ref": 75,
-    },
-    {
-        "label": "5U conC (1 mo)",
-        "path": _fb_root / "5U_conC",
-        "file_glob": "XENE19 58852 calvin PET aging *.txt",
-        "bg_files": [_fb_root / "5U_conC" /
-                     "XENE19 58852 background -90,300C 1k Ks-1 20260126 pre conC.txt"],
-        "temp_poly": _fb_temp_poly,
-        "T1": (0, 50), "T2": (130, 180),
-        "uv_months": 1,
-        "refs": _fb_refs(80),
-        "all_ref_segs": {80: FINAL_BATTERY_ALL_REFS},
-        "Ta_parser": lambda f: float(Path(f).name.split()[5].strip(",")),
-        "start_ref_file": _fb_root / "5U_conC" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 20260126 conC start.txt",
-        "end_ref_file": _fb_root / "5U_conC" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 20260126 conC end.txt",
-        "Ta_ref": 80,
-    },
-    {
-        "label": "5U conF (3 mo)",
-        "path": _fb_root / "5U_conF",
-        "file_glob": "XENE19 58852 calvin PET aging *.txt",
-        "bg_files": [
-            _fb_root / "5U_conC" /
-            "XENE19 58852 background -90,300C 1k Ks-1 20260126 pre conC.txt",
-            _fb_root / "5U_conH" /
-            "XENE19 58852 background -90,300C 1k Ks-1 20260126 pre conH.txt",
-        ],
-        "temp_poly": _fb_temp_poly,
-        "T1": (0, 50), "T2": (150, 200),
-        "uv_months": 3,
-        "refs": _fb_refs(90),
-        "all_ref_segs": {90: FINAL_BATTERY_ALL_REFS},
-        "Ta_parser": lambda f: float(Path(f).name.split()[5].strip(",")),
-        "start_ref_file": _fb_root / "5U_conF" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 20260126 conF start.txt",
-        "end_ref_file": _fb_root / "5U_conF" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 20260126 conF end.txt",
-        "Ta_ref": 90,
-    },
-    {
-        "label": "5U conH (5 mo) [58852]",
-        "path": _fb_root / "5U_conH",
-        "file_glob": "XENE19 58852 calvin PET aging *.txt",
-        "bg_files": [_fb_root / "5U_conH" /
-                     "XENE19 58852 background -90,300C 1k Ks-1 20260126 pre conH.txt"],
-        "temp_poly": _fb_temp_poly,
-        "T1": (0, 50), "T2": (170, 210),
-        "uv_months": 5,
-        "refs": _fb_refs(92.5),
-        "all_ref_segs": {92.5: FINAL_BATTERY_ALL_REFS},
-        "Ta_parser": lambda f: float(Path(f).name.split()[5].strip(",")),
-        "start_ref_file": _fb_root / "5U_conH" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 20260126 conH start.txt",
-        "end_ref_file": _fb_root / "5U_conH" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 20260126 conH end.txt",
-        "Ta_ref": 92.5,
-    },
-    {
-        "label": "5U conK (8 mo) [58852 fb]",
-        "path": _fb_root / "5U_conK",
-        "file_glob": "XENE19 58852 calvin PET aging *.txt",
-        "bg_files": [_fb_root / "5U_conK" /
-                     "XENE19 58852 background -90,300C 1k Ks-1 28012025 pre conK.txt"],
-        "temp_poly": _fb_temp_poly,
-        "T1": (0, 50), "T2": (180, 230),
-        "uv_months": 8,
-        "refs": _fb_refs(110),
-        "all_ref_segs": {110: FINAL_BATTERY_ALL_REFS},
-        "Ta_parser": lambda f: float(Path(f).name.split()[5].strip(",")),
-        "start_ref_file": _fb_root / "5U_conK" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 28012025 conK start.txt",
-        "end_ref_file": _fb_root / "5U_conK" /
-            "XENE19 58852 calvin PET ref -90, 280 1000Ks-1 28012025 conK end.txt",
-        "Ta_ref": 110,
-    },
-    {
-        "label": "5U conK (8 mo) [58852_conK]",
-        "path": DATA_ROOT / "58852_5U_conK",
-        "file_glob": "XENE19 58852 calvin PET isotherm aging *.txt",
-        "bg_files": [DATA_ROOT / "58852_5U_conK" /
-                     "XENE19 58852 background with oil -90,300C 1k Ks-1 20260119 1 and 2.txt"],
-        "temp_poly": _fb_temp_poly,
-        "T1": (0, 50), "T2": (180, 250),
-        "T2_by_Ta": {110: (180, 250), 95: (165, 200)},
-        "uv_months": 8,
-        "refs": {
-            110: {"start": [5, 9], "end": [109, 113]},
-            95:  {"start": [5, 9], "end": [109, 113]},
-        },
-        "all_ref_segs": {110: FINAL_BATTERY_ALL_REFS, 95: FINAL_BATTERY_ALL_REFS},
-        "Ta_parser": lambda f: float(Path(f).name.split()[6].strip(",")),
-    },
-    {
-        "label": "5U conH (5 mo) [58851]",
-        "path": DATA_ROOT / "58851_5U_conH",
-        "file_glob": "XENE19 58851 calvin PET aging *.txt",
-        "bg_files": [DATA_ROOT / "58851_5U_conH" /
-                     "XENE19 58851 background with oil -90,300C 1k Ks-1 20251202 n1-5.txt"],
-        "temp_poly": (156.6 - 147.395, 0),
-        "T1": (0, 50), "T2": (180, 220),
-        "T1_by_Ta": {
-            97.5: (20, 60), 95: (20, 60), 92.5: (20, 60), 90: (0, 50),
-            77.5: (0, 60), 75: (0, 60), 72.5: (0, 60), 70: (0, 60),
-        },
-        "T2_by_Ta": {
-            97.5: (190, 230), 95: (180, 210), 92.5: (190, 240), 90: (180, 210),
-            77.5: (170, 220), 75: (180, 220), 72.5: (180, 220), 70: (150, 200),
-        },
-        "uv_months": 5,
-        "refs": {
-            97.5: {"start": [5, 9], "end": [194, 198]},
-            95:   {"start": [5, 9], "end": [194, 198]},
-            92.5: {"start": [5, 9], "end": [193, 197]},
-            90:   {"start": [5, 9], "end": [193, 197]},
-            77.5: {"start": [5, 9], "end": [194, 198]},
-            75:   {"start": [5, 9], "end": [193, 197]},
-            72.5: {"start": [5, 9], "end": [193, 197]},
-            70:   {"start": [5, 9], "end": [193, 197]},
-        },
-        "all_ref_segs": _5U_58851_ALL_REFS,
-        "Ta_parser": lambda f: float(Path(f).name.split()[5].strip(",")),
-    },
-]
-
-ALL_CFGS = [PRISTINE_CFG] + UV_DATASETS
-
-_UV_MONTHS = sorted({d["uv_months"] for d in UV_DATASETS})
-_UV_CMAP = cm.plasma
-_UV_NORM = Normalize(vmin=0, vmax=max(_UV_MONTHS))
-
-
-def uv_color(months):
-    return _UV_CMAP(_UV_NORM(months))
-
-
-# ── Helpers ────────────────────────────────────────────────────────────
-
-def get_T1_T2(cfg, Ta):
-    T1 = cfg.get("T1_by_Ta", {}).get(Ta, cfg["T1"])
-    T2 = cfg.get("T2_by_Ta", {}).get(Ta, cfg["T2"])
-    return T1, T2
-
-
-def prepare_background(cfg):
-    curves = {}
-    for i, bg_path in enumerate(cfg["bg_files"]):
-        bg_data = extract_T_and_dsc(parse_mettler_dsc_txt_file(str(bg_path)))
-        curves[i] = average_curves(bg_data)
-    bg_curve = average_curves(curves) if len(curves) > 1 else curves[0]
-    a, b = cfg["temp_poly"]
-    bg_curve["T"] = a + b * bg_curve["T"] + bg_curve["T"]
-    return bg_curve
-
-
-def load_processed_data(file_path, bg_curve, temp_poly, cut_idx=CUT_IDX):
-    data = extract_T_and_dsc(parse_mettler_dsc_txt_file(str(file_path)))
-    a, b = temp_poly
-    for curve in data.values():
-        curve["T"] = a + b * curve["T"] + curve["T"]
-    for key in data:
-        data[key] = slice_curve_idx(data[key], i_start=cut_idx)
-    return subtract_background(data, bg_curve)
-
-
-def load_ref_file(file_path, bg_curve, temp_poly):
-    data = extract_T_and_dsc(parse_mettler_dsc_txt_file(str(file_path)))
-    a, b = temp_poly
-    for curve in data.values():
-        curve["T"] = a + b * curve["T"] + curve["T"]
-    data = subtract_background(data, bg_curve)
-    for seg in [9, 5]:
-        if seg in data:
-            return data[seg]
-    return None
-
-
-def compute_Tf_safe(curve, T1, T2):
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            return fictive_temperature(curve, T1, T2)["Tf"]
-    except Exception:
-        return np.nan
-
-
-def get_aging_files(cfg):
-    return sorted(glob.glob(str(cfg["path"] / cfg["file_glob"])))
-
-
-def parse_Ta(file_path, cfg):
-    return cfg["Ta_parser"](file_path)
-
-
-def parse_rep(file_path):
-    m = re.search(r"n(\d+)\.txt$", Path(file_path).name)
-    return int(m.group(1)) if m else 0
-
-
-def get_ref_list(cfg, Ta):
-    """Full ordered list of ref segments for a file at the given Ta."""
-    if cfg.get("all_ref_segs") and Ta in cfg["all_ref_segs"]:
-        return cfg["all_ref_segs"][Ta]
-    if Ta in cfg.get("refs", {}):
-        r = cfg["refs"][Ta]
-        return r.get("start", []) + r.get("end", [])
-    return []
-
-
-def tf_in_range(tf, T1, T2):
-    return T1[1] < tf < T2[0]
+SAVE_DIR = Path(__file__).resolve().parent / "figs"
+SAVE_DIR.mkdir(exist_ok=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -562,7 +261,7 @@ def analysis_all_ref_tf():
     fig, ax = plt.subplots(1, 1, figsize=(8, 5))
     order_cmap = cm.viridis
     order_norm = Normalize(vmin=0, vmax=1)
-    pts = []  # (x, tf, order_frac)
+    pts = []
 
     for cfg in ALL_CFGS:
         bg = prepare_background(cfg)
