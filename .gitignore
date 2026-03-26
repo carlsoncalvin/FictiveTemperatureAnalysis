@@ -1,2 +1,4 @@
 /.idea
 /Data/5D_conH
+__pycache__/
+analysis/figs/
